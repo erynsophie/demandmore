@@ -408,3 +408,38 @@
   .install span{flex:1 1 140px}
   @media (display-mode: standalone){ body{padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)} }
   @media (max-width:900px){ .side-note{flex-wrap:wrap} }
+
+  /* Centre the logo (and the menu on phones) */
+  aside .logo{margin:0 auto}
+  @media (max-width:900px){ aside nav{justify-content:center} aside .logo{max-width:190px} }
+
+  /* ---------- Goal history ---------- */
+  .gbtns{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+  .nudge{background:rgba(255,176,32,.12);border:1px solid var(--amber);border-radius:8px;padding:8px 10px;font-size:13px;margin:8px 0}
+  .pastgoals summary{cursor:pointer;color:var(--muted)}
+  .pg{padding:8px 0;border-top:1px solid var(--line)}
+  .pg:first-of-type{border-top:0}
+  .goalform h3{margin-bottom:4px}
+
+  /* ---------- Running plans ---------- */
+  .planhead{border-left:3px solid var(--brand)}
+  .three{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+  #runForm label,.logrun label{display:grid;gap:4px;font-size:12px;color:var(--muted)}
+  #runForm input,#runForm select,.logrun input,.logrun select{width:100%;min-width:0}
+  #runForm,.logrun{display:grid;gap:8px}
+  .logrun{margin-top:8px;padding:10px;background:var(--panel);border-radius:8px}
+  .week{margin-bottom:14px}
+  .wkhead{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px;padding-bottom:4px;border-bottom:1px solid var(--line)}
+  .run{display:grid;grid-template-columns:52px 1fr auto;gap:10px;align-items:start;padding:8px 10px;border-radius:8px;background:var(--panel2);margin-bottom:6px;border-left:3px solid var(--line)}
+  .run.k-long{border-left-color:var(--brand)} .run.k-q{border-left-color:var(--amber)} .run.k-race{border-left-color:var(--red);background:rgba(255,97,97,.08)} .run.k-easy{border-left-color:var(--green)} .run.k-cross{border-left-color:var(--muted)}
+  .run.today{outline:1px solid var(--brand)}
+  .run.done .rbody > div:first-child b{text-decoration:none}
+  .rdate{display:grid;font-size:12px;color:var(--muted);text-align:center}
+  .rdate b{color:var(--text);font-size:13px}
+  .rbody{display:grid;gap:3px;min-width:0}
+  .rbody .st{margin-left:4px}
+  .ract{display:flex;align-items:center}
+  .del.inline{position:static;width:26px;height:26px;border-radius:50%;border:0;background:var(--panel);color:var(--muted);cursor:pointer;font-size:15px}
+  .del.inline:hover{color:var(--red)}
+  @media (max-width:700px){ .three{grid-template-columns:1fr 1fr} .run{grid-template-columns:44px 1fr} .ract{grid-column:2} }
+  @media (max-width:700px){ .goalcard > .bar{flex-direction:column;align-items:stretch} .goalcard .gbtns{justify-content:flex-start} }

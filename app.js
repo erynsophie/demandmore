@@ -75,6 +75,11 @@ function evaluate(c, logs, today){
   else if (gap > 5) flags.push({ sev:'high', title:'No data for ' + gap + ' days', detail:'Last entry was ' + fmtDate(last.date) + '. Worth a personal message before they drift.' });
   else if (gap > 3) flags.push({ sev:'med', title:'No data for ' + gap + ' days', detail:'Entries have dropped off recently.' });
 
+  if (c.stepsT && l7.length >= 3 && stats.steps != null){
+    const sr = stats.steps / c.stepsT;
+    if (sr < .8) flags.push({ sev:'med', title:'Steps below goal', detail:'Averaging ' + Math.round(stats.steps).toLocaleString('en-GB') + ' steps a day against a goal of ' + c.stepsT.toLocaleString('en-GB') + '.' });
+    else if (sr >= 1) flags.push({ sev:'good', title:'Hitting step goal', detail:'Averaging ' + Math.round(stats.steps).toLocaleString('en-GB') + ' steps a day (goal ' + c.stepsT.toLocaleString('en-GB') + ').' });
+  }
   if (l7.length >= 3 && stats.kcal != null && stats.prot != null){
     const kr = stats.kcal / c.kcalT, pr = stats.prot / c.protT;
     if (kr < .75) flags.push({ sev:'high', title:'Intake well below target', detail:'Averaging ' + Math.round(stats.kcal) + ' kcal against a target of ' + c.kcalT + ' over the last ' + l7.length + ' entries. Check this is intentional and sustainable.' });
@@ -124,7 +129,7 @@ const S = {
   people:[], staff:[], members:[], logs:{}, notes:{},
   sel:null, coachFilter:'all', search:'', showArchived:false,
   intent:null, draft:'', markDone:true, formDate:null,
-  photos:{}, photoUrls:{}, cmp:{}, lightbox:null, photoBusy:false, editGoal:false,
+  photos:{}, runs:{}, goalHist:{}, runForm:null, logRun:null, completing:false, newGoal:false, photoUrls:{}, cmp:{}, lightbox:null, photoBusy:false, editGoal:false,
   loginSent:false, loginEmail:'', verifying:false, loginErr:'', channel:null, pending:false, onboard:false, onboardErr:'', onboardBusy:false
 };
 const $ = s => document.querySelector(s);
@@ -143,7 +148,7 @@ function toClient(p){
   return { id:p.id, name:p.full_name || p.email || 'New client', email:p.email || '', phone:p.phone || '', role:p.role,
     rag:p.rag, goalType:p.goal_type || null, goal:GOALS[p.goal_type]?.dir || 'maintain', goalDetails:p.goal_details || {},
     targetDate:p.target_date || null, targetEvent:p.target_event || '', intake:p.intake || {}, intakeDone:!!p.intake_done,
-    kcalT:p.kcal_target, protT:p.protein_target,
+    kcalT:p.kcal_target, protT:p.protein_target, stepsT:p.steps_target || null, goalSetOn:p.goal_set_on || null,
     start:p.start_date, lastCheckIn:p.last_coach_contact, active:p.active, pausedUntil:p.paused_until || null };
 }
 const n = v => v == null ? null : Number(v);
@@ -151,7 +156,7 @@ const toLog = r => ({ date:r.entry_date, kcalIn:n(r.kcal_in), kcalOut:n(r.kcal_o
   sleep:n(r.sleep_rating), mood:n(r.mood_rating), steps:n(r.steps), sleepNote:r.sleep_note || '', moodNote:r.mood_note || '' });
 const byId = id => S.members.find(c => c.id === id) || S.people.map(toClient).find(c => c.id === id);
 const logsOf = id => S.logs[id] || [];
-const evalFor = c => evaluate(c, logsOf(c.id), todayStr());
+const evalFor = c => { const r = evaluate(c, logsOf(c.id), todayStr()); runFlags(c, todayStr()).forEach(f => r.flags.push(f)); return r; };
 
 /* =====================================================================
    Sign-in and data loading
@@ -214,16 +219,24 @@ async function loadMemberData(){
     .gte('entry_date', addDays(todayStr(), -90)).order('entry_date');
   if (error){ toast('Could not load your entries: ' + error.message); return; }
   S.logs = { [S.me.id]: data.map(toLog) };
-  const ph = await sb.from('progress_photos').select('*').eq('member_id', S.me.id).order('taken_on');
+  const [ph, rn, gh] = await Promise.all([
+    sb.from('progress_photos').select('*').eq('member_id', S.me.id).order('taken_on'),
+    sb.from('run_sessions').select('*').eq('member_id', S.me.id).order('run_date'),
+    sb.from('goal_history').select('*').eq('member_id', S.me.id).order('ended_on')
+  ]);
   S.photos = {}; (ph.data || []).forEach(r => (S.photos[r.member_id] ||= []).push(r));
+  S.runs = {}; (rn.data || []).forEach(r => (S.runs[r.member_id] ||= []).push(r));
+  S.goalHist = {}; (gh.data || []).forEach(r => (S.goalHist[r.member_id] ||= []).push(r));
 }
 
 async function loadStaffData(){
-  const [p, c, nt, ph] = await Promise.all([
+  const [p, c, nt, ph, rn, gh] = await Promise.all([
     sb.from('profiles').select('*').order('full_name'),
     sb.from('check_ins').select('*').gte('entry_date', addDays(todayStr(), -60)).order('entry_date'),
     sb.from('coach_notes').select('*'),
-    sb.from('progress_photos').select('*').order('taken_on')
+    sb.from('progress_photos').select('*').order('taken_on'),
+    sb.from('run_sessions').select('*').gte('run_date', addDays(todayStr(), -180)).order('run_date'),
+    sb.from('goal_history').select('*').order('ended_on')
   ]);
   const err = p.error || c.error || nt.error;
   if (err){ toast('Could not load data: ' + err.message); return; }
@@ -233,6 +246,8 @@ async function loadStaffData(){
   S.logs = {}; c.data.forEach(r => (S.logs[r.member_id] ||= []).push(toLog(r)));
   S.notes = {}; nt.data.forEach(r => { S.notes[r.member_id] = r.notes; });
   S.photos = {}; (ph.data || []).forEach(r => (S.photos[r.member_id] ||= []).push(r));
+  S.runs = {}; (rn.data || []).forEach(r => (S.runs[r.member_id] ||= []).push(r));
+  S.goalHist = {}; (gh.data || []).forEach(r => (S.goalHist[r.member_id] ||= []).push(r));
   if (!S.members.some(m => m.id === S.sel)) S.sel = S.members[0]?.id || null;
 }
 
@@ -257,7 +272,7 @@ function stopLive(){ if (S.channel){ sb.removeChannel(S.channel); S.channel = nu
    ===================================================================== */
 function navItems(){
   if (!isStaff()) return S.me.intake_done
-    ? [['today','Check-in'],['goal','My goal'],['mine','My progress'],['photos','My photos']]
+    ? [['today','Check-in'],['goal','My goal']].concat(hasPlan(toClient(S.me)) ? [['plan','My plan']] : []).concat([['mine','My progress'],['photos','My photos']])
     : [['intake','Get started']];
   const items = [['checkins','Check-ins'],['progress','Clients'],['members','Client Database']];
   if (isAdmin()) items.push(['team','Settings']);
@@ -275,7 +290,7 @@ function render(){
     (k==='checkins' && overdue ? '<span class="badge">'+overdue+'</span>' : '')+'</button>').join('');
   $('#who').innerHTML = '<div class="who"><b>'+esc(S.me.full_name || S.me.email)+'</b>'+esc({member:'Client',coach:'Coach',admin:'Coach (admin)'}[S.me.role])+
     '</div><p><button class="linkbtn" data-act="signout">Sign out</button></p>' + installHtml();
-  const views = { intake:vIntake, today:vToday, goal:vGoal, mine:vMine, photos:vPhotos, checkins:vCheckins, progress:vProgress, members:vMembers, team:vTeam };
+  const views = { intake:vIntake, today:vToday, goal:vGoal, plan:vPlan, mine:vMine, photos:vPhotos, checkins:vCheckins, progress:vProgress, members:vMembers, team:vTeam };
   const v = views[S.view] && navItems().some(i => i[0] === S.view) ? views[S.view] : views[navItems()[0][0]];
   $('#main').innerHTML = v() + lightboxHtml();
   hydratePhotos();
@@ -320,7 +335,7 @@ function vToday(){
   const val = v => v == null ? '' : esc(v);
   const done = logsOf(S.me.id).some(l => l.date === T);
   return goalStrip(toClient(S.me), T) + '<div class="top"><div><h1>Hi '+esc(first(S.me.full_name))+'</h1><p>'+(done ? 'Today\u2019s check-in is in. You can update it until midnight.' : 'Log today\u2019s numbers and '+esc(COACH_FIRST_NAME)+' will see them straight away.')+'</p></div></div>' +
-    '<div class="phone"><header><h2 style="color:var(--on-brand)">Daily check-in</h2><span style="color:var(--on-brand)" class="small">Your targets: '+S.me.kcal_target+' kcal, '+S.me.protein_target+'g protein</span></header>' +
+    '<div class="phone"><header><h2 style="color:var(--on-brand)">Daily check-in</h2><span style="color:var(--on-brand)" class="small">Your targets: '+S.me.kcal_target+' kcal, '+S.me.protein_target+'g protein'+(S.me.steps_target ? ', '+Number(S.me.steps_target).toLocaleString('en-GB')+' steps' : '')+'</span></header>' +
     '<form id="logForm"><label>Date<input type="date" id="formDate" name="date" value="'+d+'" min="'+addDays(T,-7)+'" max="'+T+'" required></label>' +
     '<div class="two"><label>Calories tracked<input name="kcalIn" type="number" min="0" inputmode="numeric" value="'+val(e.kcalIn)+'" required></label><label>Calories burned<input name="kcalOut" type="number" min="0" inputmode="numeric" value="'+val(e.kcalOut)+'" required></label></div>' +
     '<div class="two"><label>Protein (g)<input name="protein" type="number" min="0" inputmode="numeric" value="'+val(e.protein)+'" required></label><label>Weight (kg)<input name="weight" type="number" step="0.1" min="1" inputmode="decimal" value="'+val(e.weight)+'" required></label></div>' +
@@ -388,9 +403,25 @@ function goalStrip(c, T){
   if (!c.targetDate || daysBetween(T, c.targetDate) < 0) return '';
   return '<div class="goalstrip"><span>'+(GOALS[c.goalType]?.icon || '\uD83C\uDFAF')+'</span><b>'+esc(countdownText(c, T))+'</b><span class="muted small">'+esc(fmtDate(c.targetDate))+'</span></div>';
 }
+function pastGoalsHtml(c){
+  const h = (S.goalHist[c.id] || []).slice().reverse();
+  if (!h.length) return '';
+  const OUT = { achieved:['ok','Achieved'], partly:['due','Partly'], not_achieved:['overdue','Not this time'], changed:['paused','Changed'] };
+  return '<details class="mt pastgoals"><summary class="small">Past goals ('+h.length+')</summary>' + h.map(g => { const o = OUT[g.outcome] || OUT.changed;
+    return '<div class="pg"><div><b>'+(GOALS[g.goal_type]?.icon||'')+' '+esc(goalLabel(g.goal_type))+'</b>'+(g.target_event ? ' \u00B7 '+esc(g.target_event) : '')+' <span class="st '+o[0]+'">'+o[1]+'</span></div>' +
+      '<div class="muted small">'+(g.started_on ? esc(fmtDate(g.started_on))+' to ' : 'Ended ')+esc(fmtDate(g.ended_on))+(goalSummary({ goalType:g.goal_type, goalDetails:g.goal_details||{} }) ? ' \u00B7 '+esc(goalSummary({ goalType:g.goal_type, goalDetails:g.goal_details||{} })) : '')+'</div>' +
+      (g.note ? '<div class="small">\u201C'+esc(g.note)+'\u201D</div>' : '') + '</div>'; }).join('') + '</details>';
+}
+function completeHtml(c, forCoach){
+  return '<form id="completeForm" data-id="'+c.id+'" class="goalform"><h3>How did it go?</h3><p class="muted small">This goal will be saved under Past goals'+(forCoach ? '' : ' so you can look back on it')+'. Then you\u2019ll set the next one.</p>' +
+    '<div class="goalpick">'+[['achieved','\uD83C\uDFC6 Achieved it'],['partly','\uD83D\uDC4D Partly there'],['not_achieved','\uD83D\uDD01 Not this time'],['changed','\u21AA\uFE0F Changing direction']].map(([k,l],i) => '<label class="gopt"><input type="radio" name="outcome" value="'+k+'"'+(i===0?' checked':'')+'><span>'+l+'</span></label>').join('')+'</div>' +
+    '<label class="mt">'+(forCoach ? 'Note (optional, e.g. finish time)' : 'Anything to note? (optional, e.g. your finish time)')+'<input name="note" placeholder="e.g. Finished in 1:47:20"></label>' +
+    '<div class="bar mt"><button class="btn" type="submit">Save and set next goal</button><button class="btn ghost" type="button" data-act="cancelComplete">Cancel</button></div></form>';
+}
 function goalCard(c, L, stats, T, forCoach){
-  if (!c.goalType) return '<div class="card goalcard"><h3>Goal</h3><p class="muted small">'+(forCoach ? esc(first(c.name)) + ' hasn\u2019t filled in their goals yet. They\u2019re asked when they first sign in, or you can set them now.' : 'No goal set yet.')+'</p>' +
-    '<button class="btn sm" data-act="editGoal" data-id="'+c.id+'">Set goal</button></div>';
+  if (S.completing === c.id) return '<div class="card goalcard">'+completeHtml(c, forCoach)+'</div>';
+  if (!c.goalType) return '<div class="card goalcard"><h3>Goal</h3><p class="muted small">'+(forCoach ? esc(first(c.name)) + ' doesn\u2019t have a current goal. ' + ((S.goalHist[c.id]||[]).length ? 'Set their next one now, or they can do it themselves on their My goal page.' : 'They\u2019re asked when they first sign in, or you can set it now.') : 'You don\u2019t have a current goal. Set your next one and ' + esc(COACH_FIRST_NAME) + ' will see it.')+'</p>' +
+    '<button class="btn sm" data-act="editGoal" data-id="'+c.id+'">Set '+((S.goalHist[c.id]||[]).length ? 'next' : '')+' goal</button>' + pastGoalsHtml(c) + '</div>';
   const g = goalProgress(c, stats, T), sum = goalSummary(c);
   let bar = '';
   if (g.target != null && g.latest != null){
@@ -407,9 +438,10 @@ function goalCard(c, L, stats, T, forCoach){
       (intake.injuries ? '<p class="small"><b>Injuries or limits:</b> '+esc(intake.injuries)+'</p>' : '') +
       (intake.notes ? '<p class="small"><b>Notes:</b> '+esc(intake.notes)+'</p>' : '') + '</details>' : '';
   return '<div class="card goalcard"><div class="bar"><div class="grow"><span class="muted small">Goal</span><h3>'+(GOALS[c.goalType]?.icon||'')+' '+esc(goalLabel(c.goalType))+'</h3>' +
-      (sum ? '<p class="small">'+esc(sum)+'</p>' : '') + '</div><button class="btn ghost sm" data-act="editGoal" data-id="'+c.id+'">Edit goal</button></div>' +
+      (sum ? '<p class="small">'+esc(sum)+'</p>' : '') + (c.goalSetOn ? '<p class="muted small">Set '+esc(fmtDate(c.goalSetOn))+'</p>' : '') + '</div><div class="gbtns"><button class="btn ghost sm" data-act="editGoal" data-id="'+c.id+'">Edit goal</button><button class="btn sm'+(c.targetDate && daysBetween(T, c.targetDate) < 0 ? '' : ' ghost')+'" data-act="completeGoal" data-id="'+c.id+'">Goal complete</button></div></div>' +
+      (c.targetDate && daysBetween(T, c.targetDate) < 0 ? '<p class="nudge">\uD83C\uDFC1 '+esc(c.targetEvent || 'The target date')+' has passed. Tap <b>Goal complete</b> to record how it went and set the next goal.</p>' : '') +
     (c.targetDate ? '<div class="countdown'+(g.daysLeft < 0 ? ' past' : '')+'"><b>'+esc(countdownText(c, T))+'</b><span class="muted small">'+esc(fmtDate(c.targetDate))+'</span></div>' : '') +
-    bar + about + '</div>';
+    bar + about + pastGoalsHtml(c) + '</div>';
 }
 
 // The goal form: used for the client's first-time intake, and for editing a goal later.
@@ -442,6 +474,22 @@ function goalForm(c, mode){
     '<div class="bar mt"><button class="btn" type="submit">'+(mode === 'intake' ? 'Save and get started' : 'Save goal')+'</button>' +
     (mode === 'intake' ? '' : '<button class="btn ghost" type="button" data-act="cancelGoal">Cancel</button>') + '</div></form>';
 }
+async function completeGoal(form){
+  const id = form.dataset.id, f = new FormData(form);
+  const c = isStaff() ? S.members.find(m => m.id === id) : toClient(S.me);
+  const hist = { member_id:id, goal_type:c.goalType, goal_details:c.goalDetails || {}, target_date:c.targetDate, target_event:c.targetEvent || '',
+    outcome:f.get('outcome'), note:String(f.get('note') || '').trim(), started_on:c.goalSetOn || null, ended_on:todayStr() };
+  const btn = form.querySelector('button[type=submit]'); btn.disabled = true;
+  const ins = await sb.from('goal_history').insert(hist).select().single();
+  if (ins.error){ btn.disabled = false; toast('Not saved: ' + ins.error.message); return; }
+  const clear = { goal_type:null, goal_details:{}, target_date:null, target_event:'', goal_set_on:null };
+  const up = await sb.from('profiles').update(clear).eq('id', id);
+  if (up.error){ btn.disabled = false; toast('Not saved: ' + up.error.message); return; }
+  (S.goalHist[id] ||= []).push(ins.data);
+  S.completing = false; S.editGoal = true;
+  if (isStaff()) await loadStaffData(); else Object.assign(S.me, clear);
+  render(); toast(hist.outcome === 'achieved' ? 'Brilliant, goal saved! Now set the next one.' : 'Saved. Now set the next goal.');
+}
 async function saveGoal(form){
   const f = new FormData(form), id = form.dataset.id, mode = form.dataset.mode, t = f.get('goal_type');
   const g = k => String(f.get(k) ?? '').trim(), gn = k => g(k) === '' ? undefined : Number(g(k));
@@ -454,6 +502,8 @@ async function saveGoal(form){
   Object.keys(details).forEach(k => (details[k] === undefined || details[k] === '') && delete details[k]);
   const dated = f.get('has_date') && g('target_date');
   const row = { goal_type:t, goal_details:details, target_date: dated ? g('target_date') : null, target_event: dated ? g('target_event') : '' };
+  const before = isStaff() ? S.members.find(m => m.id === id) : toClient(S.me);
+  if (mode === 'intake' || !before?.goalType || before.goalType !== t) row.goal_set_on = todayStr();
   if (form.querySelector('[name=experience]')){
     row.intake = { experience:g('experience'), days:g('days'), where:g('where'), injuries:g('injuries'), notes:g('notes') };
   }
@@ -484,11 +534,11 @@ function vMine(){
   const c = toClient(S.me); const T = todayStr();
   const L = [...logsOf(c.id)].sort((a,b)=>a.date<b.date?-1:1);
   const { stats } = evaluate(c, L, T);
-  return '<div class="top"><div><h1>My progress</h1><p>Daily targets: '+c.kcalT+' kcal and '+c.protT+'g protein.</p></div></div>' +
-    goalCard(c, L, stats, T, false) + metricsHtml(stats) + chartsHtml(L, c, T) + entriesTable(L);
+  return '<div class="top"><div><h1>My progress</h1><p>Daily targets: '+c.kcalT+' kcal, '+c.protT+'g protein'+(c.stepsT ? ' and '+c.stepsT.toLocaleString('en-GB')+' steps' : '')+'.</p></div></div>' +
+    goalCard(c, L, stats, T, false) + metricsHtml(stats, c) + chartsHtml(L, c, T) + entriesTable(L);
 }
 
-function metricsHtml(stats){
+function metricsHtml(stats, c){
   return '<div class="metrics">' +
     '<div class="metric"><b>'+(stats.weight!=null?fmt1(stats.weight)+' kg':'No data')+'</b><span>Latest weigh-in'+(stats.slope!=null?', trend '+(stats.slope>0?'+':'')+fmt1(stats.slope)+' kg/week':'')+'</span></div>' +
     '<div class="metric"><b>'+(stats.bf!=null?fmt1(stats.bf)+'%':'No data')+'</b><span>Latest body fat</span></div>' +
@@ -497,7 +547,7 @@ function metricsHtml(stats){
     '<div class="metric"><b>'+(stats.prot!=null?Math.round(stats.prot)+'g':'No data')+'</b><span>Avg protein</span></div>' +
     '<div class="metric"><b>'+(stats.sleep!=null?fmt1(stats.sleep)+'/10':'No data')+'</b><span>Avg sleep rating</span></div>' +
     '<div class="metric"><b>'+(stats.mood!=null?fmt1(stats.mood)+'/10':'No data')+'</b><span>Avg mood rating</span></div>' +
-    '<div class="metric"><b>'+(stats.steps!=null?Math.round(stats.steps).toLocaleString('en-GB'):'No data')+'</b><span>Avg daily steps</span></div>' +
+    '<div class="metric"><b>'+(stats.steps!=null?Math.round(stats.steps).toLocaleString('en-GB'):'No data')+'</b><span>Avg daily steps'+(c && c.stepsT ? ' (goal '+c.stepsT.toLocaleString('en-GB')+')' : '')+'</span></div>' +
     '<div class="metric"><b>'+(stats.logged7||0)+' / 7</b><span>Days logged this week</span></div></div>';
 }
 function chartsHtml(L, c, T){
@@ -508,7 +558,7 @@ function chartsHtml(L, c, T){
     chart('Calories in and out', [{name:'In',color:'var(--green)',pts:pts('kcalIn')},{name:'Burned',color:'var(--amber)',pts:pts('kcalOut')}], {target:c.kcalT}) +
     chart('Protein (g)', [{name:'Protein',color:'var(--brand)',pts:pts('protein')}], {target:c.protT}) +
     chart('Sleep and mood (1 to 10)', [{name:'Sleep',color:'var(--brand2)',pts:pts('sleep')},{name:'Mood',color:'var(--amber)',pts:pts('mood')}], {target:6, targetLabel:'Dashed line: 6, below this is flagged'}) +
-    chart('Steps', [{name:'Steps',color:'var(--green)',pts:pts('steps')}]) + '</div>';
+    chart('Steps', [{name:'Steps',color:'var(--green)',pts:pts('steps')}], c.stepsT ? {target:c.stepsT, targetLabel:'Dashed line: step goal'} : {}) + '</div>';
 }
 function entriesTable(L){
   const rt = v => v == null ? '' : '<span class="'+(v < 6 ? 'bad' : '')+'">'+v+'/10</span>';
@@ -537,6 +587,150 @@ function chart(title, series, o = {}){
   svg += '</svg>';
   const lg = '<div class="legend">'+cut.map(s=>'<span><i style="background:'+s.color+'"></i>'+s.name+'</span>').join('')+(o.target!=null?'<span>'+(o.targetLabel||'Dashed line: target')+'</span>':'')+'</div>';
   return '<div class="chart"><h4>'+title+'</h4>'+lg+svg+'</div>';
+}
+
+/* ---------- Running plans ---------- */
+const RUNKINDS = {
+  easy:      { label:'Easy run',       cls:'k-easy' },
+  long:      { label:'Long run',       cls:'k-long' },
+  tempo:     { label:'Tempo run',      cls:'k-q' },
+  intervals: { label:'Intervals',      cls:'k-q' },
+  recovery:  { label:'Recovery run',   cls:'k-easy' },
+  race:      { label:'Race day',       cls:'k-race' },
+  cross:     { label:'Cross-training', cls:'k-cross' }
+};
+const FEEL = { 1:'Easy', 2:'Good', 3:'Hard' };
+const runsOf = id => S.runs[id] || [];
+const hasPlan = c => c.goalType === 'running' || runsOf(c.id).length > 0;
+const km = v => v == null || v === '' ? '' : (Math.round(Number(v) * 10) / 10) + ' km';
+const mondayOf = iso => { const d = parseISO(iso); d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); return fmtISO(d); };
+const RACE_KM = { '5k':5, '10k':10, 'Half marathon':21.1, 'Marathon':42.2 };
+const PEAK_LONG = { '5k':8, '10k':14, 'Half marathon':19, 'Marathon':32, 'Ultra':32, 'Other':12 };
+
+// Builds a simple plan from next Monday to race day: easy run, a quality session (tempo or intervals),
+// a long run that builds up with an easier week every 4th week, then a taper. Coaches can edit any run after.
+function buildPlan(c){
+  const T = todayStr(), race = c.targetDate, dist = c.goalDetails?.distance || 'Other';
+  if (!race || daysBetween(T, race) < 3) return [];
+  let start = mondayOf(addDays(T, 1)); if (start <= T) start = addDays(start, 7);
+  let weeks = Math.floor(daysBetween(start, mondayOf(race)) / 7);
+  if (weeks > 20){ start = addDays(mondayOf(race), -140); weeks = 20; }
+  const peak = PEAK_LONG[dist] || 12, base = Math.max(4, Math.round(peak * 0.5));
+  const taper = weeks >= 6 ? 2 : weeks >= 3 ? 1 : 0, build = Math.max(1, weeks - taper);
+  const four = Number(c.intake?.days) >= 4;
+  const r5 = v => Math.max(3, Math.round(v * 2) / 2);
+  const quality = (i, long) => i % 2 === 0
+    ? { kind:'tempo', distance_km:r5(long * 0.4), detail:'Warm up 10 min, then a steady \u201Ccomfortably hard\u201D middle section, cool down 10 min.' }
+    : { kind:'intervals', distance_km:r5(long * 0.45), detail: (dist === '5k' || dist === '10k') ? '8 x 400m fast, 90 sec easy jog between. Warm up and cool down 10 min.' : '5 x 1 km at 10k pace, 2 min easy jog between. Warm up and cool down 10 min.' };
+  const out = [];
+  for (let i = 0; i < weeks; i++){
+    const wk = addDays(start, i * 7);
+    let long;
+    if (i < build) long = base + (peak - base) * (build === 1 ? 1 : i / (build - 1));
+    else long = peak * (i === weeks - 1 ? 0.45 : 0.65);
+    if (i < build && i % 4 === 3) long *= 0.8;
+    long = r5(long);
+    out.push({ run_date:addDays(wk, 1), kind:'easy', distance_km:r5(long * 0.45), detail:'Relaxed, conversational pace.' });
+    out.push({ run_date:addDays(wk, 3), ...quality(i, long) });
+    if (four) out.push({ run_date:addDays(wk, 5), kind:'recovery', distance_km:r5(long * 0.3), detail:'Very easy. Shake the legs out.' });
+    out.push({ run_date:addDays(wk, 6), kind:'long', distance_km:long, detail:'Slow and steady. Practise drinks and fuel on longer runs.' });
+  }
+  // race week
+  const rw = mondayOf(race);
+  [[1, { kind:'easy', distance_km:r5(peak * 0.25), detail:'Short and easy.' }], [3, { kind:'easy', distance_km:r5(peak * 0.2), detail:'Easy, finishing with 4 x 20 sec strides.' }]]
+    .forEach(([d, r]) => { const date = addDays(rw, d); if (date > T && date < race) out.push({ run_date:date, ...r }); });
+  out.push({ run_date:race, kind:'race', distance_km:RACE_KM[dist] ?? null, detail:(c.targetEvent || 'Race day') + '. Good luck!' });
+  return out.filter(r => r.run_date > T && r.run_date <= race).sort((a, b) => a.run_date < b.run_date ? -1 : 1);
+}
+function weekStats(id, T){
+  const wk = mondayOf(T), end = addDays(wk, 6);
+  const runs = runsOf(id).filter(r => r.run_date >= wk && r.run_date <= end && r.kind !== 'cross');
+  return { planned:runs.length, done:runs.filter(r => r.done).length };
+}
+function runFlags(c, T){
+  if (!hasPlan(c)) return [];
+  const recent = runsOf(c.id).filter(r => r.run_date < T && daysBetween(r.run_date, T) <= 7);
+  const missed = recent.filter(r => !r.done);
+  const f = [];
+  if (missed.length >= 2) f.push({ sev:'med', title:'Missed ' + missed.length + ' runs this week', detail:'Missed: ' + missed.map(r => RUNKINDS[r.kind].label.toLowerCase() + ' (' + fmtShort(r.run_date) + ')').join(', ') + '.' });
+  else if (recent.length >= 2 && !missed.length) f.push({ sev:'good', title:'Every planned run done this week', detail:recent.length + ' of ' + recent.length + ' runs logged.' });
+  const hard = recent.filter(r => r.done && Number(r.feel) === 3 && (r.kind === 'easy' || r.kind === 'recovery'));
+  if (hard.length) f.push({ sev:'med', title:'Easy runs feeling hard', detail:hard.length + ' easy run' + (hard.length > 1 ? 's' : '') + ' logged as hard this week. Worth checking sleep, fuelling or pace.' });
+  return f;
+}
+function runRow(r, coach, T){
+  const k = RUNKINDS[r.kind] || RUNKINDS.easy, past = r.run_date < T, today = r.run_date === T;
+  const status = r.done ? '<span class="st ok">\u2713 Done'+(r.actual_km ? ' \u00B7 '+km(r.actual_km) : '')+(r.actual_time ? ' \u00B7 '+esc(r.actual_time) : '')+(r.feel ? ' \u00B7 '+FEEL[r.feel] : '')+'</span>'
+    : past ? '<span class="st overdue">Missed</span>' : today ? '<span class="st due">Today</span>' : '';
+  const log = S.logRun === r.id ? '<form class="logrun" data-id="'+r.id+'"><div class="three"><label>Distance (km)<input name="actual_km" type="number" step="0.1" min="0" inputmode="decimal" value="'+esc(r.actual_km ?? r.distance_km ?? '')+'"></label><label>Time<input name="actual_time" placeholder="e.g. 32:15" value="'+esc(r.actual_time||'')+'"></label>' +
+      '<label>How did it feel?<select name="feel">'+Object.entries(FEEL).map(([v,l]) => '<option value="'+v+'"'+(Number(r.feel)===Number(v)?' selected':'')+'>'+l+'</option>').join('')+'</select></label></div>' +
+      '<label>Notes (optional)<input name="client_note" value="'+esc(r.client_note||'')+'"></label><div class="bar"><button class="btn sm" type="submit">Save run</button><button class="btn ghost sm" type="button" data-act="logRunCancel">Cancel</button>'+(r.done?'<button class="linkbtn small" type="button" data-act="undoRun" data-id="'+r.id+'">Mark as not done</button>':'')+'</div></form>' : '';
+  const actions = coach
+    ? '<button class="del inline" data-act="delRun" data-id="'+r.id+'" title="Delete run" aria-label="Delete run">\u00D7</button>'
+    : (S.logRun === r.id ? '' : '<button class="btn sm'+(r.done?' ghost':'')+'" data-act="logRun" data-id="'+r.id+'">'+(r.done ? 'Edit' : 'Log run')+'</button>');
+  return '<div class="run '+k.cls+(r.done?' done':'')+(today?' today':'')+'"><div class="rdate"><b>'+parseISO(r.run_date).toLocaleDateString('en-GB',{weekday:'short'})+'</b><span>'+fmtShort(r.run_date)+'</span></div>' +
+    '<div class="rbody"><div><b>'+k.label+'</b>'+(r.distance_km ? ' \u00B7 '+km(r.distance_km) : '')+' '+status+'</div>'+(r.detail ? '<div class="muted small">'+esc(r.detail)+'</div>' : '')+(r.client_note ? '<div class="small">\u201C'+esc(r.client_note)+'\u201D</div>' : '')+log+'</div>' +
+    '<div class="ract">'+actions+'</div></div>';
+}
+function planHtml(c, coach){
+  const T = todayStr(), runs = runsOf(c.id), future = runs.filter(r => r.run_date >= T);
+  const ws = weekStats(c.id, T), last28 = runs.filter(r => r.run_date < T && daysBetween(r.run_date, T) <= 28);
+  const kmDone = last28.filter(r => r.done).reduce((a, r) => a + Number(r.actual_km || r.distance_km || 0), 0);
+  const d = c.goalDetails || {};
+  const head = '<div class="card planhead"><div class="bar"><div class="grow"><span class="muted small">Running plan</span><h3>\uD83C\uDFC3 '+esc(d.distance || 'Running')+(d.target_time ? ' \u00B7 target '+esc(d.target_time) : '')+'</h3>' +
+      (c.targetDate ? '<div class="small" style="color:var(--brand2)"><b>'+esc(countdownText(c, T))+'</b></div>' : '') + '</div></div>' +
+    '<div class="kv"><span>This week <b>'+ws.done+' of '+ws.planned+'</b> runs done</span><span>Last 4 weeks <b>'+(Math.round(kmDone*10)/10)+' km</b> logged</span><span><b>'+future.length+'</b> runs to go</span></div></div>';
+  let tools = '';
+  if (coach){
+    const canGen = c.targetDate && daysBetween(T, c.targetDate) >= 3;
+    tools = '<div class="card mt"><div class="bar"><div class="grow"><h3>Build the plan</h3><p class="muted small">'+(canGen
+        ? 'Auto-builds runs from next Monday to race day, based on the race distance and how many days '+esc(first(c.name))+' can train. You can then edit, add or remove any run.'
+        : 'Add a race date to '+esc(first(c.name))+'\u2019s goal (Overview, then Edit goal) to auto-build a plan. Or add runs one at a time below.')+'</p></div>' +
+      (canGen ? '<button class="btn" data-act="genPlan" data-id="'+c.id+'">'+(future.some(r => !r.done) ? 'Rebuild future runs' : 'Generate plan to race day')+'</button>' : '') + '</div>' +
+      (S.runForm === c.id ? '<form id="runForm" data-id="'+c.id+'" class="mt"><div class="three"><label>Date<input type="date" name="run_date" value="'+addDays(T,1)+'" required></label><label>Type<select name="kind">'+Object.entries(RUNKINDS).map(([k,v]) => '<option value="'+k+'">'+v.label+'</option>').join('')+'</select></label><label>Distance (km)<input type="number" name="distance_km" step="0.5" min="0" inputmode="decimal"></label></div><label>Details<input name="detail" placeholder="e.g. 6 x 800m at 5k pace, 90 sec jog between"></label><div class="bar"><button class="btn sm" type="submit">Add run</button><button class="btn ghost sm" type="button" data-act="runFormClose">Cancel</button></div></form>'
+        : '<button class="btn ghost sm mt" data-act="runFormOpen" data-id="'+c.id+'">+ Add a run</button>') + '</div>';
+  }
+  const weeks = {}; runs.forEach(r => (weeks[mondayOf(r.run_date)] ||= []).push(r));
+  const keys = Object.keys(weeks).sort(), thisWk = mondayOf(T);
+  const pastKeys = keys.filter(k => k < thisWk), nowKeys = keys.filter(k => k >= thisWk);
+  const wkHtml = k => { const rs = weeks[k], tot = rs.reduce((a, r) => a + Number(r.distance_km || 0), 0);
+    return '<div class="week"><div class="wkhead"><b>'+(k === thisWk ? 'This week' : 'Week of '+fmtShort(k))+'</b><span class="muted small">'+(Math.round(tot*10)/10)+' km planned</span></div>'+rs.map(r => runRow(r, coach, T)).join('')+'</div>'; };
+  const list = runs.length
+    ? nowKeys.slice(0, 3).map(wkHtml).join('') + (nowKeys.length > 3 ? '<details class="mt"><summary class="small">Later weeks ('+(nowKeys.length-3)+')</summary>'+nowKeys.slice(3).map(wkHtml).join('')+'</details>' : '') + (pastKeys.length ? '<details class="mt"><summary class="small">Earlier weeks ('+pastKeys.length+')</summary>'+pastKeys.reverse().map(wkHtml).join('')+'</details>' : '')
+    : '<p class="empty">'+(coach ? 'No runs planned yet.' : esc(COACH_FIRST_NAME)+' is putting your plan together. Check back soon.')+'</p>';
+  return head + tools + '<div class="card mt">'+list+'</div>';
+}
+function vPlan(){
+  return '<div class="top"><div><h1>My plan</h1><p>Tap <b>Log run</b> after each run so '+esc(COACH_FIRST_NAME)+' can see how it went.</p></div></div>' + planHtml(toClient(S.me), false);
+}
+async function reloadRuns(id){
+  const { data } = await sb.from('run_sessions').select('*').eq('member_id', id).order('run_date');
+  S.runs[id] = data || [];
+}
+async function generatePlan(id){
+  const c = S.members.find(m => m.id === id); if (!c) return;
+  const plan = buildPlan(c), T = todayStr();
+  if (!plan.length){ toast('Add a race date at least 3 days away first'); return; }
+  const futureOpen = runsOf(id).filter(r => r.run_date > T && !r.done);
+  if (futureOpen.length && !confirm('This replaces the ' + futureOpen.length + ' upcoming runs that aren\u2019t done yet with a fresh plan. Completed runs are kept. Carry on?')) return;
+  if (futureOpen.length){ const del = await sb.from('run_sessions').delete().in('id', futureOpen.map(r => r.id)); if (del.error){ toast('Not saved: ' + del.error.message); return; } }
+  const ins = await sb.from('run_sessions').insert(plan.map(r => ({ ...r, member_id:id })));
+  if (ins.error){ toast('Not saved: ' + ins.error.message); return; }
+  await reloadRuns(id); render(); toast(plan.length + ' runs added up to ' + fmtDate(c.targetDate));
+}
+async function addRun(form){
+  const id = form.dataset.id, f = new FormData(form), dk = f.get('distance_km');
+  const ins = await sb.from('run_sessions').insert({ member_id:id, run_date:f.get('run_date'), kind:f.get('kind'), distance_km: dk === '' ? null : Number(dk), detail:String(f.get('detail')||'').trim() });
+  if (ins.error){ toast('Not saved: ' + ins.error.message); return; }
+  S.runForm = null; await reloadRuns(id); render(); toast('Run added');
+}
+async function saveRunLog(form, done = true){
+  const rid = form.dataset.id, f = new FormData(form), ak = f.get('actual_km');
+  const row = { done, actual_km: ak === '' ? null : Number(ak), actual_time:String(f.get('actual_time')||'').trim(), feel:Number(f.get('feel')) || null, client_note:String(f.get('client_note')||'').trim() };
+  const up = await sb.from('run_sessions').update(row).eq('id', rid);
+  if (up.error){ toast('Not saved: ' + up.error.message); return; }
+  const r = Object.values(S.runs).flat().find(x => String(x.id) === String(rid)); if (r) Object.assign(r, row);
+  S.logRun = null; render(); toast(done ? 'Run logged. Nice work!' : 'Updated');
 }
 
 /* ---------- Progress photos ---------- */
@@ -692,12 +886,13 @@ function vProgress(){
   '<div class="split"><div class="list" aria-label="Clients">'+list+'</div><div class="card">' +
   '<label class="picker">Client<select id="memberPick">'+S.members.map(x => '<option value="'+x.id+'"'+(x.id===c.id?' selected':'')+'>'+esc(x.name)+'</option>').join('')+'</select></label>' +
   '<div class="bar"><div class="grow"><h2>'+esc(c.name)+'</h2><span class="muted small">Client since '+esc(fmtDate(c.start))+'</span></div>'+ragChip(c.rag)+statusChip(st)+'</div>' +
-  '<div class="tabs">'+[['overview','Overview'],['photos','Photos ('+photosOf(c.id).length+')']].map(([k,l]) => '<button class="tab'+(tab===k?' on':'')+'" data-act="ctab" data-v="'+k+'">'+l+'</button>').join('')+'</div>' +
+  '<div class="tabs">'+[['overview','Overview']].concat(hasPlan(c) ? [['plan','Running plan']] : []).concat([['photos','Photos ('+photosOf(c.id).length+')']]).map(([k,l]) => '<button class="tab'+(tab===k?' on':'')+'" data-act="ctab" data-v="'+k+'">'+l+'</button>').join('')+'</div>' +
   (tab === 'photos' ? photosHtml(c.id, false) + '</div></div>' :
+   tab === 'plan' && hasPlan(c) ? planHtml(c, true) + '</div></div>' :
   (S.editGoal ? '<div class="card goalcard">'+goalForm(c, 'edit')+'</div>' : goalCard(c, L, stats, T, true)) +
   pauseHtml(c, T) +
-  '<div class="targets"><label>Calorie target<input type="number" min="1" data-field="kcal_target" data-id="'+c.id+'" value="'+c.kcalT+'"></label><label>Protein target (g)<input type="number" min="1" data-field="protein_target" data-id="'+c.id+'" value="'+c.protT+'"></label></div>' +
-  metricsHtml(stats) + chartsHtml(L, c, T) +
+  '<div class="targets"><label>Calorie target<input type="number" min="1" data-field="kcal_target" data-id="'+c.id+'" value="'+c.kcalT+'"></label><label>Protein target (g)<input type="number" min="1" data-field="protein_target" data-id="'+c.id+'" value="'+c.protT+'"></label><label>Daily step goal<input type="number" min="0" step="500" data-field="steps_target" data-id="'+c.id+'" value="'+(c.stepsT||'')+'" placeholder="e.g. 10000"></label></div>' +
+  metricsHtml(stats, c) + chartsHtml(L, c, T) +
   '<h3>Flags and feedback</h3><div style="margin-top:8px">' +
   flags.map(f => '<div class="flag '+f.sev+'"><span class="tag">'+sevTag[f.sev]+'</span><div><b>'+esc(f.title)+'</b><div class="muted small">'+esc(f.detail)+'</div></div></div>').join('') + '</div>' +
   '<div class="mt"><h4>Coach notes <span class="muted small">(clients can\u2019t see these)</span></h4><textarea rows="3" id="notes" data-id="'+c.id+'" placeholder="Context, what you agreed, programme changes...">'+esc(S.notes[c.id]||'')+'</textarea></div>' +
@@ -722,7 +917,7 @@ function vMembers(){
       f(c,'phone','Phone (for WhatsApp)','tel',c.phone) +
       '<label>Accountability<select data-field="rag" data-id="'+c.id+'">'+ragOpts(c.rag)+'</select></label>' +
 
-      f(c,'kcal_target','Calorie target','number',c.kcalT,' min="1"') + f(c,'protein_target','Protein target (g)','number',c.protT,' min="1"') +
+      f(c,'kcal_target','Calorie target','number',c.kcalT,' min="1"') + f(c,'protein_target','Protein target (g)','number',c.protT,' min="1"') + f(c,'steps_target','Daily step goal','number',c.stepsT||'',' min="0" step="500" placeholder="e.g. 10000"') +
       f(c,'start_date','Start date','date',c.start) +
       '<label class="check"><input type="checkbox" data-field="active" data-id="'+c.id+'" '+(c.active?'checked':'')+'> Active client (untick to archive)</label>' +
     '</div>';
@@ -749,6 +944,7 @@ function onboardHtml(ragOpts){
 
       '<label>Calorie target<input name="kcal_target" type="number" min="1" value="2000" required></label>' +
       '<label>Protein target (g)<input name="protein_target" type="number" min="1" value="120" required></label>' +
+      '<label>Daily step goal<input name="steps_target" type="number" min="0" step="500" value="8000"></label>' +
       '<label>Start date<input name="start_date" type="date" value="'+todayStr()+'" required></label>' +
     '</div>' + (S.onboardErr ? '<p class="err mt">'+esc(S.onboardErr)+'</p>' : '') +
     '<div class="bar mt"><button class="btn" type="submit"'+(S.onboardBusy?' disabled':'')+'>'+(S.onboardBusy?'Sending invite\u2026':'Send invite')+'</button><button class="btn ghost" type="button" data-act="onboardClose">Cancel</button></div></form>';
@@ -768,6 +964,7 @@ async function onboardSubmit(form){
       : error.message;
   }
   if (msg){ S.onboardErr = msg; render(); return; }
+  if (data?.id && Number(f.steps_target) > 0) await sb.from('profiles').update({ steps_target:Number(f.steps_target) }).eq('id', data.id);
   S.onboard = false; await loadStaffData(); render();
   toast(data?.warning || ('Invite sent to ' + f.email));
 }
@@ -812,13 +1009,28 @@ async function markDone(id, message){
 document.addEventListener('click', async e => {
   const el = e.target.closest('[data-act]'); if (!el) return;
   const a = el.dataset.act, id = el.dataset.id, v = el.dataset.v;
-  if (a === 'go'){ S.view = v; S.onboard = false; S.onboardErr = ''; S.editGoal = false; render(); }
+  if (a === 'go'){ S.view = v; S.onboard = false; S.onboardErr = ''; S.editGoal = false; S.completing = false; S.logRun = null; S.runForm = null; render(); }
   else if (a === 'signout'){ await sb.auth.signOut(); S.session = null; S.me = null; S.view = null; stopLive(); render(); }
   else if (a === 'install'){ S.installEvt.prompt(); await S.installEvt.userChoice; S.installEvt = null; render(); }
   else if (a === 'hideInstall'){ try { localStorage.setItem('hideInstall', '1'); } catch {} render(); }
   else if (a === 'loginAgain'){ S.loginSent = false; S.loginErr = ''; render(); }
   else if (a === 'ctab'){ S.clientTab = v; S.editGoal = false; render(); }
-  else if (a === 'editGoal'){ S.editGoal = true; render(); }
+  else if (a === 'editGoal'){ S.editGoal = true; S.completing = false; render(); }
+  else if (a === 'completeGoal'){ S.completing = id; S.editGoal = false; render(); }
+  else if (a === 'cancelComplete'){ S.completing = false; render(); }
+  else if (a === 'genPlan'){ el.disabled = true; await generatePlan(id); }
+  else if (a === 'runFormOpen'){ S.runForm = id; render(); }
+  else if (a === 'runFormClose'){ S.runForm = null; render(); }
+  else if (a === 'logRun'){ S.logRun = isNaN(Number(id)) ? id : Number(id); render(); }
+  else if (a === 'logRunCancel'){ S.logRun = null; render(); }
+  else if (a === 'undoRun'){ const form = el.closest('form'); await saveRunLog(form, false); }
+  else if (a === 'delRun'){
+    const r = Object.values(S.runs).flat().find(x => String(x.id) === String(id));
+    if (!r || !confirm('Delete this ' + RUNKINDS[r.kind].label.toLowerCase() + ' on ' + fmtDate(r.run_date) + '?')) return;
+    const d = await sb.from('run_sessions').delete().eq('id', r.id);
+    if (d.error){ toast('Not deleted: ' + d.error.message); return; }
+    S.runs[r.member_id] = runsOf(r.member_id).filter(x => x.id !== r.id); render(); toast('Run deleted');
+  }
   else if (a === 'cancelGoal'){ S.editGoal = false; render(); }
   else if (a === 'cmpPose'){ S.cmp[id] = { pose:v }; render(); }
   else if (a === 'zoom'){ S.lightbox = v; render(); }
@@ -829,7 +1041,7 @@ document.addEventListener('click', async e => {
   else if (a === 'resume'){ await saveProfile(id, 'paused_until', null); }
   else if (a === 'onboardOpen'){ S.onboard = true; S.onboardErr = ''; render(); document.querySelector('#onboardForm input')?.focus(); }
   else if (a === 'onboardClose'){ S.onboard = false; S.onboardErr = ''; render(); }
-  else if (a === 'open' || a === 'sel'){ S.sel = id; S.intent = null; S.editGoal = false; S.clientTab = 'overview'; S.view = 'progress'; render(); if (a === 'open') window.scrollTo(0, 0); }
+  else if (a === 'open' || a === 'sel'){ S.sel = id; S.intent = null; S.editGoal = false; S.completing = false; S.runForm = null; S.clientTab = 'overview'; S.view = 'progress'; render(); if (a === 'open') window.scrollTo(0, 0); }
   else if (a === 'done'){ el.disabled = true; await markDone(id); }
   else if (a === 'intent'){ S.intent = v; S.draft = templateDraft(byId(S.sel), v); render(); }
   else if (a === 'wa'){
@@ -862,6 +1074,9 @@ document.addEventListener('submit', async e => {
   }
   else if (e.target.id === 'onboardForm'){ await onboardSubmit(e.target); }
   else if (e.target.id === 'goalForm'){ await saveGoal(e.target); }
+  else if (e.target.id === 'completeForm'){ await completeGoal(e.target); }
+  else if (e.target.id === 'runForm'){ await addRun(e.target); }
+  else if (e.target.classList.contains('logrun')){ await saveRunLog(e.target, true); }
   else if (e.target.id === 'photoForm'){ await uploadPhotos(e.target); }
   else if (e.target.id === 'logForm'){
     const f = new FormData(e.target), num = k => f.get(k) === '' ? null : Number(f.get(k));
@@ -908,7 +1123,8 @@ document.addEventListener('change', async e => {
   }
   else if (t.dataset.field){
     const field = t.dataset.field; let value = t.type === 'checkbox' ? t.checked : t.value.trim();
-    if (t.type === 'number'){ value = Number(value); if (!(value > 0)){ toast('Enter a number above 0'); render(); return; } }
+    if (field === 'steps_target' && value === '') value = null;
+    else if (t.type === 'number'){ value = Number(value); if (!(value > 0)){ toast('Enter a number above 0'); render(); return; } }
     if (field === 'coach_id' && value === '') value = null;
     if (field === 'start_date' && !value){ render(); return; }
     await saveProfile(t.dataset.id, field, value);
