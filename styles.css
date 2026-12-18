@@ -402,3 +402,9 @@
   .thumb img{height:auto;aspect-ratio:3/4}
   @media (max-width:700px){ .thumb,.thumb img{width:100%} .thumb img{height:auto} }
   .gopt{position:relative} .goalform .gopt input{width:1px;height:1px;left:0;top:0}
+
+  /* Installable app */
+  .install{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:12px;color:var(--muted);border-top:1px solid var(--line);padding-top:10px;margin-top:8px;width:100%}
+  .install span{flex:1 1 140px}
+  @media (display-mode: standalone){ body{padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)} }
+  @media (max-width:900px){ .side-note{flex-wrap:wrap} }
