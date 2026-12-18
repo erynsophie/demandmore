@@ -3,8 +3,8 @@
 // ---------------------------------------------------------------------------
 
 // From Supabase > Project Settings > API Keys (see README). The publishable key is meant to be public.
-export const SUPABASE_URL = 'https://YOUR-PROJECT-ID.supabase.co';
-export const SUPABASE_KEY = 'YOUR-PUBLISHABLE-KEY';
+export const SUPABASE_URL = 'https://pvnzridjodllphptkftm.supabase.co';
+export const SUPABASE_KEY = 'sb_publishable_aBPCl-A8yWL0N8d0eeUVUQ_-RcrBOHP';
 
 // Branding
 export const BRAND_NAME = 'RMCG';            // short name used in messages, e.g. "it's Sam from Your Coaching"
